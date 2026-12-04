@@ -1,0 +1,413 @@
+===FILE: settings.gradle.kts===
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "MacroTyper"
+include(":app")
+
+===FILE: build.gradle.kts===
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+
+===FILE: app/build.gradle.kts===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.macrotyper"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.macrotyper"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}
+
+===FILE: app/src/main/AndroidManifest.xml===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <application
+        android:allowBackup="true"
+        android:label="MacroTyper"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MaterialComponents.DayNight.DarkActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".MacroAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+</manifest>
+
+===FILE: app/src/main/res/xml/accessibility_service_config.xml===
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewTextChanged|typeViewClicked|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_desc"
+    android:notificationTimeout="50" />
+
+===FILE: app/src/main/res/values/strings.xml===
+<resources>
+    <string name="app_name">MacroTyper</string>
+    <string name="accessibility_desc">يسمح للتطبيق بتسجيل خطوات الكتابة وإعادة تشغيلها داخل حقول النص والشات.</string>
+</resources>
+
+===FILE: app/src/main/java/com/example/macrotyper/MacroStep.kt===
+package com.example.macrotyper
+
+data class MacroStep(
+    val text: String,
+    val delayMs: Long
+)
+
+===FILE: app/src/main/java/com/example/macrotyper/MacroStorage.kt===
+package com.example.macrotyper
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+object MacroStorage {
+    private const val PREF_NAME = "macro_typer_prefs"
+    private const val KEY_STEPS = "saved_steps"
+
+    fun saveSteps(context: Context, steps: List<MacroStep>) {
+        val jsonArray = JSONArray()
+        for (step in steps) {
+            val obj = JSONObject()
+            obj.put("text", step.text)
+            obj.put("delayMs", step.delayMs)
+            jsonArray.put(obj)
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STEPS, jsonArray.toString())
+            .apply()
+    }
+
+    fun loadSteps(context: Context): MutableList<MacroStep> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_STEPS, null) ?: return mutableListOf()
+        val list = mutableListOf<MacroStep>()
+        val jsonArray = JSONArray(raw)
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            list.add(
+                MacroStep(
+                    text = obj.getString("text"),
+                    delayMs = obj.getLong("delayMs")
+                )
+            )
+        }
+        return list
+    }
+}
+
+===FILE: app/src/main/java/com/example/macrotyper/MacroAccessibilityService.kt===
+package com.example.macrotyper
+
+import android.accessibilityservice.AccessibilityService
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.*
+
+class MacroAccessibilityService : AccessibilityService() {
+
+    companion object {
+        var instance: MacroAccessibilityService? = null
+        var isRecording: Boolean = false
+        var isPlaying: Boolean = false
+        val recordedSteps = mutableListOf<MacroStep>()
+        private var lastEventTime: Long = 0L
+        private var lastCapturedText: String = ""
+
+        fun startRecording() {
+            recordedSteps.clear()
+            lastCapturedText = ""
+            lastEventTime = System.currentTimeMillis()
+            isRecording = true
+        }
+
+        fun stopRecording(): List<MacroStep> {
+            isRecording = false
+            return recordedSteps.toList()
+        }
+    }
+
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var playJob: Job? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!isRecording || event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            val currentText = event.text?.joinToString("") ?: return
+            if (currentText.isNotEmpty() && currentText != lastCapturedText) {
+                val now = System.currentTimeMillis()
+                val delay = (now - lastEventTime).coerceAtLeast(100L)
+                lastEventTime = now
+                lastCapturedText = currentText
+                recordedSteps.add(MacroStep(text = currentText, delayMs = delay))
+            }
+        }
+    }
+
+    fun playSteps(steps: List<MacroStep>, speedMultiplier: Float = 1.0f, onFinished: () -> Unit) {
+        if (isPlaying || steps.isEmpty()) return
+        isPlaying = true
+        playJob = serviceScope.launch {
+            try {
+                for (step in steps) {
+                    if (!isActive) break
+                    val adjustedDelay = (step.delayMs / speedMultiplier).toLong().coerceAtLeast(50L)
+                    delay(adjustedDelay)
+                    inputTextToFocusedNode(step.text)
+                }
+            } finally {
+                isPlaying = false
+                onFinished()
+            }
+        }
+    }
+
+    fun stopPlaying() {
+        playJob?.cancel()
+        isPlaying = false
+    }
+
+    private fun inputTextToFocusedNode(text: String) {
+        val root = rootInActiveWindow ?: return
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    override fun onInterrupt() {
+        stopPlaying()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
+        instance = null
+    }
+}
+
+===FILE: app/src/main/res/layout/activity_main.xml===
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="الحالة: جاهز"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:paddingBottom="12dp" />
+
+        <Button
+            android:id="@+id/btnEnableService"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1. تفعيل خدمة إمكانية الوصول" />
+
+        <Button
+            android:id="@+id/btnRecord"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="2. بدء تسجيل حركات الكتابة" />
+
+        <Button
+            android:id="@+id/btnStopSave"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="3. إيقاف وحفظ التسجيل" />
+
+        <Button
+            android:id="@+id/btnPlay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="4. تشغيل الخطوات المحفوظة (بعد 3 ثواني)" />
+
+        <TextView
+            android:id="@+id/tvStepsPreview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="الخطوات المحفوظة: 0"
+            android:textSize="14sp" />
+
+    </LinearLayout>
+</ScrollView>
+
+===FILE: app/src/main/java/com/example/macrotyper/MainActivity.kt===
+package com.example.macrotyper
+
+import android.content.Intent
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Button
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var tvStatus: TextView
+    private lateinit var tvStepsPreview: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        tvStatus = findViewById(R.id.tvStatus)
+        tvStepsPreview = findViewById(R.id.tvStepsPreview)
+
+        val btnEnableService: Button = findViewById(R.id.btnEnableService)
+        val btnRecord: Button = findViewById(R.id.btnRecord)
+        val btnStopSave: Button = findViewById(R.id.btnStopSave)
+        val btnPlay: Button = findViewById(R.id.btnPlay)
+
+        refreshStepsPreview()
+
+        btnEnableService.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        btnRecord.setOnClickListener {
+            if (MacroAccessibilityService.instance == null) {
+                Toast.makeText(this, "فعّل خدمة إمكانية الوصول أولاً", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            MacroAccessibilityService.startRecording()
+            tvStatus.text = "الحالة: جاري التسجيل... افتح أي شات واكتب"
+        }
+
+        btnStopSave.setOnClickListener {
+            val steps = MacroAccessibilityService.stopRecording()
+            MacroStorage.saveSteps(this, steps)
+            tvStatus.text = "الحالة: تم حفظ ${steps.size} خطوة"
+            refreshStepsPreview()
+        }
+
+        btnPlay.setOnClickListener {
+            val service = MacroAccessibilityService.instance
+            if (service == null) {
+                Toast.makeText(this, "فعّل خدمة إمكانية الوصول أولاً", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val steps = MacroStorage.loadSteps(this)
+            if (steps.isEmpty()) {
+                Toast.makeText(this, "لا توجد خطوات محفوظة", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            tvStatus.text = "الحالة: افتح الشات خلال 3 ثواني..."
+            lifecycleScope.launch {
+                delay(3000)
+                tvStatus.text = "الحالة: جاري التشغيل..."
+                service.playSteps(steps) {
+                    tvStatus.text = "الحالة: اكتمل التشغيل"
+                }
+            }
+        }
+    }
+
+    private fun refreshStepsPreview() {
+        val steps = MacroStorage.loadSteps(this)
+        val preview = steps.take(10).mapIndexed { index, s ->
+            "${index + 1}. \"${s.text}\" (${s.delayMs}ms)"
+        }.joinToString("\n")
+        tvStepsPreview.text = "الخطوات المحفوظة: ${steps.size}\n$preview"
+    }
+}
